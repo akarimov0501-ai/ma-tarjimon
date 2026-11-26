@@ -19,9 +19,8 @@ Offline English ⇄ O'zbek tarjimon. MA'ning TranslateGemma-4B asosidagi modeli 
 
 ## 2-qadam: o'rnatuvchilarni yasash (GitHub Actions — Mac kerak emas)
 
-1. Shu papkani GitHub'ga yangi repo qilib yuklang.
-2. **Actions → Build installers → Run workflow** ni bosing (`main` ga har push'da ham ishlaydi).
-3. ~15–20 daqiqadan keyin **Artifacts** bo'limida quyidagilar paydo bo'ladi:
+1. **Actions → Build installers → Run workflow** ni bosing (`main` ga har push'da ham ishlaydi).
+2. ~15–20 daqiqadan keyin **Artifacts** bo'limida quyidagilar paydo bo'ladi:
    - `MA-Tarjimon-windows-x64` → `.exe` o'rnatuvchi
    - `MA-Tarjimon-macos-arm64` → `.dmg` (M1/M2/M3/M4)
    - `MA-Tarjimon-macos-x64` → `.dmg` (Intel Mac)
@@ -45,7 +44,7 @@ npm run tauri build          # o'rnatuvchi yasaydi
 - **Imzo yo'q.** Windows SmartScreen "Noma'lum noshir" deb ogohlantiradi ("More info → Run anyway"). Mac'da birinchi ochilishda o'ng tugma → **Open** qilish kerak. Buni yo'qotish uchun Windows code-signing sertifikati va Apple Developer ID ($99/yil) bilan imzolash kerak.
 - **Faqat en ⇄ uz.** Model faqat shu ikki yo'nalishda o'qitilgan.
 - **Qurilma talabi:** Q8_0 model uchun ~6 GB bo'sh RAM kerak. Zaif kompyuterlar uchun keyinchalik Q5_K_M (~3 GB) varianti tayyorlanishi mumkin.
-- **Kodning holati:** prompt formati va matnni bo'lish mantig'i unit-testdan o'tgan. Lekin to'liq ilova hali Windows yoki Mac'da yig'ilib, haqiqiy model bilan sinalmagan. Birinchi GitHub Actions build'i shuni tekshiradi.
+- **Kodning holati:** ilova GitHub Actions orqali build qilingan va haqiqiy model bilan ishlayapti. Prompt formati va matnni bo'lish mantig'i unit-testdan o'tgan.
 
 ## Fayllar
 
