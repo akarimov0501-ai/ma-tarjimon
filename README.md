@@ -26,7 +26,7 @@ Offline English ⇄ O'zbek tarjimon. MA'ning TranslateGemma-4B asosidagi modeli 
 
 ## Rejimlar
 
-Ilovada uch alohida rejim bor (yuqoridagi **Tarjimon / Chat / Canvas** tugmalari). Hammasi bir xil yuklangan modeldan foydalanadi, rejim almashtirilganda matn va suhbat saqlanib qoladi.
+Ilovada uch alohida ish rejimi (yuqoridagi **Tarjimon / Chat / Canvas** tugmalari) va **Modellar** bo'limi bor. Hammasi bir xil yuklangan modeldan foydalanadi, rejim almashtirilganda matn va suhbat saqlanib qoladi.
 
 - **Tarjimon:** ikki oyna, til tanlash, uzun matnni bo'laklab tarjima qilish. Fayl ochish yoki oynaga tashlash (`.txt`, `.md`, `.docx`, `.pdf`, `.srt`, `.vtt`…; subtitrlarda raqam va vaqt qatorlari tarjima qilinmaydi). Natijani `.txt` / `.docx` / `.srt` qilib saqlash, ovozda tinglash, Canvas'da ochish. Rasmni tushunadigan model bilan **rasmdagi matnni tarjima qilish**. TranslateGemma bilan ham, umumiy modellar bilan ham ishlaydi.
 - **Chat:** model bilan erkin suhbat. Javob so'z-ma-so'z oqim (streaming) bilan chiqadi va istalgan payt to'xtatish mumkin. Tizim ko'rsatmasi (system prompt), temperature, "o'ylash" (reasoning modellar uchun, fikrlash jarayoni yig'ma blokda ko'rsatiladi), javobni nusxalash, ovozda o'qish, qayta javob olish, yangi suhbat. Oxirgi suhbat eslab qolinadi. Biriktirish (tugmalar, sudrab tashlash yoki Ctrl+V):
@@ -37,6 +37,15 @@ Ilovada uch alohida rejim bor (yuqoridagi **Tarjimon / Chat / Canvas** tugmalari
 
   TranslateGemma suhbatlasha olmaydi, shuning uchun u yuklanganda Chat o'chiriladi va ogohlantirish chiqadi.
 - **Canvas** (Gemini Canvas'ga o'xshash): hujjat muharriri. Matnning bir qismini belgilab (yoki butun hujjatga) amal qo'llanadi va faqat o'sha qism almashadi: tarjima (istalgan til juftligi), imloni tuzatish, rasmiyroq, soddaroq, qisqartirish, kengaytirish yoki o'z ko'rsatmangiz. Javob joyida oqib chiqadi. Har o'zgarish versiya sifatida saqlanadi (Orqaga / Oldinga, 50 tagacha). Fayl ochish, `.txt`/`.docx` saqlash, tinglash. Tarjimonning natijasini "Canvas'da ochish" bilan shu yerga olib o'tish mumkin. Tahrir amallari umumiy model talab qiladi; TranslateGemma bilan faqat tarjima ishlaydi.
+
+- **Modellar** (LM Studio / Jan'ga o'xshash): Hugging Face'dan to'g'ridan-to'g'ri model topish va yuklab olish.
+  - **Tavsiya etilgan modellar:** MA Tarjimon modeli (`Muhammadaziz3101/translategemma-4b-uzbek-gguf`), Gemma 3 4B (chat + rasm), Qwen2.5-Omni 3B (chat + rasm + ovoz), Qwen3 4B.
+  - **Qidiruv:** HF'dagi barcha GGUF repo'lar, yuklanishlar soni bo'yicha. Yopiq (gated) modellar belgilanadi.
+  - **Variantlar:** repo ochilganda barcha kvantlar (Q4_K_M, Q5_K_M, Q8_0…) hajmi bilan ko'rsatiladi. Kompyuter RAM'iga qarab har biriga "Mos keladi / Sig'ishi qiyin / Juda katta" belgisi qo'yiladi va eng mosi **★ Tavsiya** qilinadi (joy ko'p bo'lsa Q8_0, aks holda Q6_K → Q5_K_M → Q4_K_M…). Bo'lib yuklangan (`-00001-of-00003`) modellar bitta variant sifatida ko'rinadi.
+  - **Proyektor:** repo'da `mmproj` bo'lsa, rasm/ovoz uchun u ham birga yuklanadi (o'chirib qo'yish mumkin).
+  - **Yuklab olish:** progress, tezlik, qolgan vaqt, to'xtatish. Uzilgan yoki to'xtatilgan yuklash `.part` faylidan **to'xtagan joyidan davom etadi**.
+  - **Kutubxona:** yuklab olingan modellar ro'yxati (ilova ma'lumotlar papkasidagi `models/`): bir bosishda ishga tushirish, tugallanmaganini davom ettirish, o'chirish.
+  - **HF token:** yopiq modellar uchun. Token operatsion tizimning xavfsiz kalitlar omborida (Windows Credential Manager / macOS Keychain) saqlanadi va interfeysga qaytarilmaydi.
 
 ### Rasm va ovoz — qo'shimcha dastur kerak emas
 
@@ -75,7 +84,7 @@ npm run tauri build          # o'rnatuvchi yasaydi
 - **Imzo yo'q.** Windows SmartScreen "Noma'lum noshir" deb ogohlantiradi ("More info → Run anyway"). Mac'da birinchi ochilishda o'ng tugma → **Open** qilish kerak. Buni yo'qotish uchun Windows code-signing sertifikati va Apple Developer ID ($99/yil) bilan imzolash kerak.
 - **TranslateGemma faqat en ⇄ uz.** MA modeli faqat shu ikki yo'nalishda o'qitilgan. Boshqa tillar uchun umumiy model kerak; ularning o'zbekcha sifati modelga bog'liq.
 - **Qurilma talabi:** Q8_0 model uchun ~6 GB bo'sh RAM kerak. Zaif kompyuterlar uchun keyinchalik Q5_K_M (~3 GB) varianti tayyorlanishi mumkin.
-- **Kodning holati:** ilova GitHub Actions orqali build qilingan va TranslateGemma modeli bilan ishlayapti. Prompt formati va matnni bo'lish mantig'i unit-testdan o'tgan. Umumiy model, Chat, Canvas, rasm/ovoz kirish yangi qo'shilgan va hali haqiqiy modellar bilan sinalmagan.
+- **Kodning holati:** ilova GitHub Actions orqali build qilingan va TranslateGemma modeli bilan ishlayapti. Prompt formati va matnni bo'lish mantig'i unit-testdan o'tgan. Umumiy model, Chat, Canvas, rasm/ovoz kirish va HF'dan yuklab olish yangi qo'shilgan va hali haqiqiy modellar bilan sinalmagan.
 
 ## Fayllar
 
@@ -87,6 +96,9 @@ npm run tauri build          # o'rnatuvchi yasaydi
 | `src/Canvas.tsx` | Canvas rejimi: hujjat muharriri, belgilangan qismga amallar, versiyalar |
 | `src/files.ts` | Fayl o'qish (txt/docx/pdf/srt), rasm, audio→WAV, mikrofon, TTS, `.txt`/`.docx` saqlash |
 | `src/llm.ts` | Modelga bir martalik so'rov (Canvas va rasmdan tarjima uchun) |
+| `src/Models.tsx` | Modellar bo'limi: HF qidiruv, variantlar, yuklab olish, kutubxona, token |
+| `src/quant.ts` | Kvantni aniqlash, RAM'ga moslik va tavsiya |
+| `src-tauri/src/hf.rs` | Hugging Face API, davom ettiriladigan yuklab olish, kutubxona, token (keychain), RAM ma'lumoti |
 | `src/langs.ts` | Tillar ro'yxati |
 | `src/chunk.ts` | Uzun matnni bo'laklarga ajratish va qayta yig'ish |
 | `src/store.ts` | Sozlamalarni `localStorage` da saqlash |

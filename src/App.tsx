@@ -3,13 +3,14 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import Canvas from "./Canvas";
 import Chat from "./Chat";
+import Models from "./Models";
 import Translator from "./Translator";
 import { store, type ModelKind } from "./store";
 
 type Status = "none" | "loading" | "ready" | "error";
 /** Model kind the user asked for in settings. */
 type KindSetting = "auto" | ModelKind;
-type View = "translate" | "chat" | "canvas";
+type View = "translate" | "chat" | "canvas" | "models";
 /** "auto" = look for *mmproj*.gguf next to the model, "none" = text only, otherwise a path. */
 type Projector = string;
 
@@ -24,7 +25,7 @@ function fileName(path: string) {
 export default function App() {
   const [view, setView] = useState<View>(() => {
     const v = store.get("view");
-    return v === "chat" || v === "canvas" ? v : "translate";
+    return v === "chat" || v === "canvas" || v === "models" ? v : "translate";
   });
   const [modelPath, setModelPath] = useState<string | null>(() => store.get("modelPath"));
   const [useGpu, setUseGpu] = useState(() => store.get("useGpu") !== "0");
@@ -79,9 +80,13 @@ export default function App() {
       filters: [{ name: "GGUF model", extensions: ["gguf"] }],
     });
     if (typeof picked !== "string") return;
-    setModelPath(picked);
-    store.set("modelPath", picked);
-    loadModel(picked, useGpu, kindSetting, ctxSize);
+    useModel(picked);
+  }
+
+  function useModel(path: string) {
+    setModelPath(path);
+    store.set("modelPath", path);
+    loadModel(path, useGpu, kindSetting, ctxSize);
   }
 
   function toggleGpu() {
@@ -146,6 +151,9 @@ export default function App() {
             </button>
             <button role="tab" aria-selected={view === "canvas"} onClick={() => setView("canvas")}>
               Canvas
+            </button>
+            <button role="tab" aria-selected={view === "models"} onClick={() => setView("models")}>
+              Modellar
             </button>
           </nav>
         </div>
@@ -252,10 +260,14 @@ export default function App() {
         </section>
       )}
 
-      {status === "none" && (
+      {status === "none" && view !== "models" && (
         <div className="notice">
-          Boshlash uchun <b>Model tanlash</b> tugmasini bosing va kompyuteringizdagi <code>.gguf</code> model faylini
-          tanlang. <b>Tarjimon</b> rejimi MA'ning TranslateGemma modeli bilan ham, umumiy modellar bilan ham ishlaydi;{" "}
+          Boshlash uchun{" "}
+          <button className="link inline" onClick={() => setView("models")}>
+            Modellar
+          </button>{" "}
+          bo'limidan modelni yuklab oling yoki <b>Model tanlash</b> tugmasi bilan kompyuteringizdagi <code>.gguf</code>{" "}
+          faylni tanlang. <b>Tarjimon</b> rejimi MA'ning TranslateGemma modeli bilan ham, umumiy modellar bilan ham ishlaydi;{" "}
           <b>Chat</b> va <b>Canvas</b> tahriri uchun umumiy model (Qwen, Llama, Gemma, Mistral…) kerak. Rasm va ovoz
           uchun ularni tushunadigan model va uning <code>mmproj</code> fayli kerak. Hammasi kompyuteringizda bajariladi,
           internet kerak emas.
@@ -278,6 +290,9 @@ export default function App() {
       </div>
       <div className="view" hidden={view !== "canvas"}>
         <Canvas ready={ready} kind={kind} temperature={temperature} incoming={canvasIn} />
+      </div>
+      <div className="view" hidden={view !== "models"}>
+        <Models onLoad={useModel} currentModel={ready ? modelPath : null} loading={loading} />
       </div>
     </div>
   );

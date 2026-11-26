@@ -8,6 +8,8 @@
 //!   embedded chat template is used (`/v1/chat/completions`). Works in both the translator
 //!   and the chat mode of the app.
 
+mod hf;
+
 use std::{
     fs::File,
     io::{Read, Seek, SeekFrom},
@@ -722,13 +724,23 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
         .manage(ChatCancel::default())
+        .manage(hf::DownloadCancel::default())
         .invoke_handler(tauri::generate_handler![
             start_engine,
             stop_engine,
             translate,
             chat,
             stop_chat,
-            save_file
+            save_file,
+            hf::hf_search,
+            hf::hf_files,
+            hf::hf_download,
+            hf::hf_cancel,
+            hf::hf_set_token,
+            hf::hf_has_token,
+            hf::list_local_models,
+            hf::delete_local_model,
+            hf::system_info
         ])
         .build(tauri::generate_context!())
         .expect("error while building MA Tarjimon");
