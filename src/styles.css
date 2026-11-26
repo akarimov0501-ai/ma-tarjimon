@@ -75,6 +75,89 @@ button:disabled { cursor: default; opacity: 0.5; }
 
 .gpu { display: flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); user-select: none; }
 
+.tabs {
+  display: flex;
+  gap: 2px;
+  margin-left: 12px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+}
+.tabs button {
+  background: transparent;
+  border: none;
+  border-radius: 7px;
+  padding: 4px 14px;
+  font-size: 14px;
+  color: var(--muted);
+}
+.tabs button[aria-selected="true"] { background: var(--accent); color: var(--accent-text); font-weight: 600; }
+.tabs button:hover:not([aria-selected="true"]) { color: var(--text); }
+
+.view { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 12px; }
+.view[hidden] { display: none; }
+
+.chat-bar { display: flex; gap: 8px; justify-content: flex-end; }
+
+.chat {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.chat-empty { margin: auto; }
+.msg { max-width: 80%; display: flex; flex-direction: column; gap: 4px; }
+.msg.user { align-self: flex-end; }
+.msg.assistant { align-self: flex-start; }
+.msg-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  padding: 10px 14px;
+  border-radius: 12px;
+  font-size: 15px;
+}
+.msg.user .msg-text { background: var(--accent); color: var(--accent-text); border-bottom-right-radius: 4px; }
+.msg.assistant .msg-text { background: var(--bg); border: 1px solid var(--border); border-bottom-left-radius: 4px; }
+.msg-actions { display: flex; gap: 12px; padding-left: 4px; }
+.typing { color: var(--muted); animation: pulse 0.8s infinite alternate; }
+.reasoning { font-size: 13px; color: var(--muted); }
+.reasoning summary { cursor: pointer; }
+.reasoning div { white-space: pre-wrap; padding: 6px 0 0 12px; border-left: 2px solid var(--border); margin-top: 4px; }
+
+.composer { display: flex; gap: 10px; align-items: flex-end; }
+.composer textarea {
+  flex: 1;
+  resize: none;
+  font: 15px/1.5 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 14px;
+  outline: none;
+  max-height: 200px;
+}
+.composer textarea:focus { border-color: var(--accent); }
+
+.settings .grow { flex: 1 1 320px; }
+.settings textarea.system {
+  font: 14px/1.4 "Segoe UI", system-ui, -apple-system, Roboto, sans-serif;
+  color: var(--text);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 8px;
+  resize: vertical;
+}
+.settings .check { flex-direction: row; align-items: center; gap: 6px; }
+
 .badge {
   font-size: 12px;
   padding: 2px 8px;

@@ -1,10 +1,12 @@
 //! MA Tarjimon backend.
 //!
 //! Runs a bundled llama.cpp `llama-server` (from `resources/llama/`) on a free local port
-//! with the .gguf model the user picked. Two prompt modes:
+//! with the .gguf model the user picked. Two model kinds:
 //! - **TranslateGemma**: the exact raw prompt format MA's model was trained on (`/completion`).
+//!   Translator mode only.
 //! - **Chat**: any other GGUF model. llama-server runs with `--jinja`, so the model's own
-//!   embedded chat template is used (`/v1/chat/completions`).
+//!   embedded chat template is used (`/v1/chat/completions`). Works in both the translator
+//!   and the chat mode of the app.
 
 use std::{
     fs::File,
@@ -12,13 +14,16 @@ use std::{
     net::TcpListener,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Mutex,
+    },
     time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tauri::{AppHandle, Manager, RunEvent, State};
+use tauri::{ipc::Channel, AppHandle, Manager, RunEvent, State};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -424,12 +429,179 @@ async fn translate(
     }
 }
 
+// ---------------------------------------------------------------------------------------
+// Chat mode
+// ---------------------------------------------------------------------------------------
+
+/// Set by `stop_chat`; the running `chat` stream checks it between chunks.
+#[derive(Default)]
+struct ChatCancel(AtomicBool);
+
+#[derive(Deserialize)]
+struct ChatTurn {
+    role: String,
+    content: String,
+}
+
+/// Streamed to the UI through a Tauri channel.
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum ChatEvent {
+    /// A piece of the answer.
+    Delta { text: String },
+    /// A piece of the model's reasoning (thinking models, when thinking is on).
+    Reasoning { text: String },
+    /// Generation finished. `stopped` = the user pressed stop.
+    Done { stopped: bool },
+}
+
+#[derive(Debug, PartialEq)]
+enum SseItem {
+    Skip,
+    Done,
+    Data { content: String, reasoning: String },
+    Error(String),
+}
+
+/// Parses one line of llama-server's OpenAI-style SSE stream.
+fn parse_sse_line(line: &str) -> SseItem {
+    let line = line.trim_end_matches('\r');
+    let Some(payload) = line.strip_prefix("data:") else { return SseItem::Skip };
+    let payload = payload.trim();
+    if payload == "[DONE]" {
+        return SseItem::Done;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(payload) else { return SseItem::Skip };
+    if let Some(err) = v.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| err.to_string());
+        return SseItem::Error(msg);
+    }
+    let delta = &v["choices"][0]["delta"];
+    let text = |key: &str| delta.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let (content, reasoning) = (text("content"), text("reasoning_content"));
+    if content.is_empty() && reasoning.is_empty() {
+        SseItem::Skip
+    } else {
+        SseItem::Data { content, reasoning }
+    }
+}
+
+/// Builds the `messages` array: optional system prompt + the conversation.
+fn chat_messages(system: Option<&str>, turns: &[ChatTurn]) -> Result<Vec<Value>, String> {
+    let mut out = Vec::with_capacity(turns.len() + 1);
+    if let Some(s) = system.map(str::trim).filter(|s| !s.is_empty()) {
+        out.push(json!({ "role": "system", "content": s }));
+    }
+    for t in turns {
+        if t.role != "user" && t.role != "assistant" {
+            return Err(format!("Noma'lum xabar roli: {}", t.role));
+        }
+        out.push(json!({ "role": t.role, "content": t.content }));
+    }
+    if out.last().and_then(|m| m["role"].as_str()) != Some("user") {
+        return Err("Oxirgi xabar foydalanuvchidan bo'lishi kerak".into());
+    }
+    Ok(out)
+}
+
+/// Sends the conversation to the model and streams the answer back through `on_event`.
+#[tauri::command]
+async fn chat(
+    state: State<'_, EngineState>,
+    cancel: State<'_, ChatCancel>,
+    messages: Vec<ChatTurn>,
+    system: Option<String>,
+    temperature: Option<f32>,
+    thinking: Option<bool>,
+    on_event: Channel<ChatEvent>,
+) -> Result<(), String> {
+    let (port, mode) = current(&state)?;
+    if mode == Mode::TranslateGemma {
+        return Err(
+            "Chat rejimi uchun umumiy model kerak (Qwen, Llama, Gemma…). \
+TranslateGemma faqat tarjima qiladi — u bilan Tarjimon rejimidan foydalaning."
+                .into(),
+        );
+    }
+    cancel.0.store(false, Ordering::SeqCst);
+
+    let body = json!({
+        "messages": chat_messages(system.as_deref(), &messages)?,
+        "temperature": temperature.unwrap_or(0.7).clamp(0.0, 2.0),
+        "stream": true,
+        "cache_prompt": true,
+        "chat_template_kwargs": { "enable_thinking": thinking.unwrap_or(false) }
+    });
+    let mut resp = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/v1/chat/completions"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("Chat xatosi: {e}"))?;
+    if !resp.status().is_success() {
+        return Err(http_error(resp).await);
+    }
+
+    // SSE lines can be split across chunks (and inside a UTF-8 character), so buffer bytes.
+    let mut buf: Vec<u8> = Vec::new();
+    loop {
+        if cancel.0.load(Ordering::SeqCst) {
+            // Dropping `resp` closes the connection; llama-server then stops generating.
+            let _ = on_event.send(ChatEvent::Done { stopped: true });
+            return Ok(());
+        }
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break,
+            Err(e) => return Err(format!("Chat xatosi: {e}")),
+        };
+        buf.extend_from_slice(&chunk);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            match parse_sse_line(&String::from_utf8_lossy(&line[..line.len() - 1])) {
+                SseItem::Skip => {}
+                SseItem::Done => {
+                    let _ = on_event.send(ChatEvent::Done { stopped: false });
+                    return Ok(());
+                }
+                SseItem::Error(msg) => return Err(format!("Chat xatosi: {msg}")),
+                SseItem::Data { content, reasoning } => {
+                    if !reasoning.is_empty() {
+                        let _ = on_event.send(ChatEvent::Reasoning { text: reasoning });
+                    }
+                    if !content.is_empty() {
+                        let _ = on_event.send(ChatEvent::Delta { text: content });
+                    }
+                }
+            }
+        }
+    }
+    let _ = on_event.send(ChatEvent::Done { stopped: false });
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_chat(cancel: State<'_, ChatCancel>) {
+    cancel.0.store(true, Ordering::SeqCst);
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(EngineState::default())
-        .invoke_handler(tauri::generate_handler![start_engine, stop_engine, translate])
+        .manage(ChatCancel::default())
+        .invoke_handler(tauri::generate_handler![
+            start_engine,
+            stop_engine,
+            translate,
+            chat,
+            stop_chat
+        ])
         .build(tauri::generate_context!())
         .expect("error while building MA Tarjimon");
 
@@ -478,6 +650,43 @@ mod tests {
             "<start_of_turn>user\nYou are a professional {{ src }} translator"
         ));
         assert!(!is_translategemma_template("<|im_start|>user\n{{ content }}"));
+    }
+
+    #[test]
+    fn sse_lines_parse() {
+        assert_eq!(parse_sse_line(""), SseItem::Skip);
+        assert_eq!(parse_sse_line("data: [DONE]"), SseItem::Done);
+        assert_eq!(
+            parse_sse_line(r#"data: {"choices":[{"delta":{"content":"Salom"}}]}"#),
+            SseItem::Data { content: "Salom".into(), reasoning: String::new() }
+        );
+        assert_eq!(
+            parse_sse_line("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\r"),
+            SseItem::Data { content: String::new(), reasoning: "hmm".into() }
+        );
+        assert_eq!(parse_sse_line(r#"data: {"choices":[{"delta":{"role":"assistant"}}]}"#), SseItem::Skip);
+        assert_eq!(
+            parse_sse_line(r#"data: {"error":{"message":"context full"}}"#),
+            SseItem::Error("context full".into())
+        );
+    }
+
+    #[test]
+    fn chat_messages_build() {
+        let turns = vec![
+            ChatTurn { role: "user".into(), content: "Salom".into() },
+            ChatTurn { role: "assistant".into(), content: "Assalomu alaykum!".into() },
+            ChatTurn { role: "user".into(), content: "Qalaysan?".into() },
+        ];
+        let m = chat_messages(Some("  Sen yordamchisan  "), &turns).unwrap();
+        assert_eq!(m.len(), 4);
+        assert_eq!(m[0]["role"], "system");
+        assert_eq!(m[0]["content"], "Sen yordamchisan");
+        assert_eq!(m[3]["content"], "Qalaysan?");
+        assert_eq!(chat_messages(Some("   "), &turns).unwrap().len(), 3);
+        assert!(chat_messages(None, &turns[..2]).is_err());
+        let bad = vec![ChatTurn { role: "tool".into(), content: "x".into() }];
+        assert!(chat_messages(None, &bad).is_err());
     }
 
     #[test]
