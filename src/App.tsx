@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
+import Canvas from "./Canvas";
 import Chat from "./Chat";
 import Translator from "./Translator";
 import { store, type ModelKind } from "./store";
@@ -8,9 +9,11 @@ import { store, type ModelKind } from "./store";
 type Status = "none" | "loading" | "ready" | "error";
 /** Model kind the user asked for in settings. */
 type KindSetting = "auto" | ModelKind;
-type View = "translate" | "chat";
+type View = "translate" | "chat" | "canvas";
+/** "auto" = look for *mmproj*.gguf next to the model, "none" = text only, otherwise a path. */
+type Projector = string;
 
-type EngineInfo = { mode: ModelKind; ctx_size: number };
+type EngineInfo = { mode: ModelKind; ctx_size: number; vision: boolean; audio: boolean; mmproj: string | null };
 
 const CTX_OPTIONS = [2048, 4096, 8192, 16384, 32768];
 
@@ -19,12 +22,18 @@ function fileName(path: string) {
 }
 
 export default function App() {
-  const [view, setView] = useState<View>(() => (store.get("view") === "chat" ? "chat" : "translate"));
+  const [view, setView] = useState<View>(() => {
+    const v = store.get("view");
+    return v === "chat" || v === "canvas" ? v : "translate";
+  });
   const [modelPath, setModelPath] = useState<string | null>(() => store.get("modelPath"));
   const [useGpu, setUseGpu] = useState(() => store.get("useGpu") !== "0");
   const [status, setStatus] = useState<Status>("none");
   const [loadError, setLoadError] = useState("");
   const [kind, setKind] = useState<ModelKind | null>(null);
+  const [engine, setEngine] = useState<EngineInfo | null>(null);
+  const [projector, setProjector] = useState<Projector>(() => store.get("mmproj") || "auto");
+  const [canvasIn, setCanvasIn] = useState<{ text: string; name: string | null; nonce: number } | null>(null);
 
   const [kindSetting, setKindSetting] = useState<KindSetting>(
     () => (store.get("promptMode") as KindSetting | null) ?? "auto",
@@ -35,18 +44,21 @@ export default function App() {
 
   useEffect(() => store.set("view", view), [view]);
 
-  const loadModel = useCallback(async (path: string, gpu: boolean, ks: KindSetting, ctx: number) => {
+  const loadModel = useCallback(async (path: string, gpu: boolean, ks: KindSetting, ctx: number, proj?: Projector) => {
     setStatus("loading");
     setLoadError("");
     setKind(null);
+    setEngine(null);
     try {
       const info = await invoke<EngineInfo>("start_engine", {
         modelPath: path,
         useGpu: gpu,
         ctxSize: ctx,
         promptMode: ks,
+        mmproj: proj ?? (store.get("mmproj") || "auto"),
       });
       setKind(info.mode);
+      setEngine(info);
       setStatus("ready");
     } catch (e) {
       setStatus("error");
@@ -91,6 +103,26 @@ export default function App() {
     if (modelPath) loadModel(modelPath, useGpu, kindSetting, ctx);
   }
 
+  function changeProjector(p: Projector) {
+    setProjector(p);
+    store.set("mmproj", p);
+    if (modelPath) loadModel(modelPath, useGpu, kindSetting, ctxSize, p);
+  }
+
+  async function pickProjector() {
+    const picked = await open({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "mmproj (GGUF)", extensions: ["gguf"] }],
+    });
+    if (typeof picked === "string") changeProjector(picked);
+  }
+
+  function openInCanvas(text: string, name: string | null) {
+    setCanvasIn({ text, name, nonce: Date.now() });
+    setView("canvas");
+  }
+
   function changeTemperature(t: number) {
     setTemperature(t);
     store.set("temperature", String(t));
@@ -112,6 +144,9 @@ export default function App() {
             <button role="tab" aria-selected={view === "chat"} onClick={() => setView("chat")}>
               Chat
             </button>
+            <button role="tab" aria-selected={view === "canvas"} onClick={() => setView("canvas")}>
+              Canvas
+            </button>
           </nav>
         </div>
         <div className="model">
@@ -132,6 +167,16 @@ export default function App() {
               }
             >
               {kind === "translategemma" ? "TranslateGemma" : "Umumiy model"}
+            </span>
+          )}
+          {ready && engine?.vision && (
+            <span className="badge" title="Model rasmni tushunadi">
+              Rasm
+            </span>
+          )}
+          {ready && engine?.audio && (
+            <span className="badge" title="Model ovozni tushunadi">
+              Ovoz
             </span>
           )}
           <label className="gpu" title="Video karta (GPU) bo'lsa tezroq ishlaydi">
@@ -168,6 +213,20 @@ export default function App() {
             </select>
           </label>
           <label>
+            <span>Rasm / ovoz (mmproj)</span>
+            <span className="row">
+              <select
+                value={projector === "auto" || projector === "none" ? projector : "file"}
+                onChange={(e) => (e.target.value === "file" ? pickProjector() : changeProjector(e.target.value))}
+                disabled={loading}
+              >
+                <option value="auto">Avto (model papkasidan)</option>
+                <option value="none">O'chirilgan (faqat matn)</option>
+                <option value="file">{projector !== "auto" && projector !== "none" ? fileName(projector) : "Faylni tanlash…"}</option>
+              </select>
+            </span>
+          </label>
+          <label>
             <span>Tarjima temperature: {temperature.toFixed(1)}</span>
             <input
               type="range"
@@ -179,8 +238,16 @@ export default function App() {
             />
           </label>
           <p className="muted settings-note">
-            Model turi yoki kontekst o'zgarsa, model qayta yuklanadi. Kattaroq kontekst ko'proq xotira oladi va uzun
-            suhbatlar uchun kerak. Tarjima uchun temperature 0 tavsiya etiladi.
+            Model turi, kontekst yoki mmproj o'zgarsa, model qayta yuklanadi. Kattaroq kontekst ko'proq xotira oladi va
+            uzun suhbatlar, rasm va audio uchun kerak. Rasm va ovozni tushunadigan modellar (Gemma 3, Qwen2.5-VL,
+            Qwen2.5-Omni, Gemma 3n…) yonida <code>mmproj-….gguf</code> fayli bo'ladi: uni model bilan bir papkaga qo'ysangiz,
+            avtomatik topiladi.
+            {ready && engine && (
+              <>
+                {" "}
+                Hozir: {engine.mmproj ? `mmproj — ${fileName(engine.mmproj)}` : "mmproj yuklanmagan"}.
+              </>
+            )}
           </p>
         </section>
       )}
@@ -189,18 +256,28 @@ export default function App() {
         <div className="notice">
           Boshlash uchun <b>Model tanlash</b> tugmasini bosing va kompyuteringizdagi <code>.gguf</code> model faylini
           tanlang. <b>Tarjimon</b> rejimi MA'ning TranslateGemma modeli bilan ham, umumiy modellar bilan ham ishlaydi;{" "}
-          <b>Chat</b> rejimi uchun umumiy model (Qwen, Llama, Gemma, Mistral…) kerak. Hammasi kompyuteringizda
-          bajariladi, internet kerak emas.
+          <b>Chat</b> va <b>Canvas</b> tahriri uchun umumiy model (Qwen, Llama, Gemma, Mistral…) kerak. Rasm va ovoz
+          uchun ularni tushunadigan model va uning <code>mmproj</code> fayli kerak. Hammasi kompyuteringizda bajariladi,
+          internet kerak emas.
         </div>
       )}
       {loadError && <pre className="error">{loadError}</pre>}
 
       {/* Both views stay mounted so switching tabs keeps text, progress and a running chat. */}
       <div className="view" hidden={view !== "translate"}>
-        <Translator ready={ready} kind={kind} temperature={temperature} />
+        <Translator
+          ready={ready}
+          kind={kind}
+          vision={!!engine?.vision}
+          temperature={temperature}
+          onOpenCanvas={openInCanvas}
+        />
       </div>
       <div className="view" hidden={view !== "chat"}>
-        <Chat ready={ready} kind={kind} />
+        <Chat ready={ready} kind={kind} vision={!!engine?.vision} audio={!!engine?.audio} />
+      </div>
+      <div className="view" hidden={view !== "canvas"}>
+        <Canvas ready={ready} kind={kind} temperature={temperature} incoming={canvasIn} />
       </div>
     </div>
   );

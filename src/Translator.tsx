@@ -1,54 +1,56 @@
-import { useEffect, useRef, useState, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type DragEvent, type KeyboardEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { joinPieces, MAX_CHUNK, MAX_CHUNK_CHAT, splitText } from "./chunk";
+import {
+  DOC_ACCEPT,
+  IMAGE_ACCEPT,
+  isSubtitleFile,
+  isSubtitleMeta,
+  readDocument,
+  readImage,
+  saveTextAs,
+  speak,
+  stopSpeaking,
+  translatedName,
+  ttsAvailable,
+} from "./files";
+import { LANGS, TG_LANGS, langEnglish, langLabel } from "./langs";
+import { ask, stopAsk } from "./llm";
 import { store, type ModelKind } from "./store";
 
-/** Must match `LANGS` in src-tauri/src/lib.rs. */
-const LANGS: { code: string; label: string }[] = [
-  { code: "en", label: "English" },
-  { code: "uz", label: "O'zbekcha" },
-  { code: "ru", label: "Русский" },
-  { code: "tr", label: "Türkçe" },
-  { code: "kk", label: "Қазақша" },
-  { code: "ky", label: "Кыргызча" },
-  { code: "tg", label: "Тоҷикӣ" },
-  { code: "tk", label: "Türkmençe" },
-  { code: "az", label: "Azərbaycanca" },
-  { code: "de", label: "Deutsch" },
-  { code: "fr", label: "Français" },
-  { code: "es", label: "Español" },
-  { code: "it", label: "Italiano" },
-  { code: "pt", label: "Português" },
-  { code: "ar", label: "العربية" },
-  { code: "fa", label: "فارسی" },
-  { code: "hi", label: "हिन्दी" },
-  { code: "zh", label: "中文" },
-  { code: "ja", label: "日本語" },
-  { code: "ko", label: "한국어" },
-];
-const TG_LANGS = ["en", "uz"];
+type Props = {
+  ready: boolean;
+  kind: ModelKind | null;
+  vision: boolean;
+  temperature: number;
+  /** Opens the current source and translation in Canvas for editing. */
+  onOpenCanvas: (text: string, docName: string | null) => void;
+};
 
-function langLabel(code: string) {
-  return LANGS.find((l) => l.code === code)?.label ?? code;
-}
-
-type Props = { ready: boolean; kind: ModelKind | null; temperature: number };
-
-export default function Translator({ ready, kind, temperature }: Props) {
+export default function Translator({ ready, kind, vision, temperature, onOpenCanvas }: Props) {
   const [src, setSrc] = useState(() => store.get("src") ?? "en");
   const [tgt, setTgt] = useState(() => store.get("tgt") ?? "uz");
   const [input, setInput] = useState("");
   const [output, setOutput] = useState("");
+  const [docName, setDocName] = useState<string | null>(null);
+  const [image, setImage] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<[number, number] | null>(null);
   const [copied, setCopied] = useState(false);
+  const [speaking, setSpeaking] = useState<"in" | "out" | null>(null);
+  const [dragOver, setDragOver] = useState(false);
   const cancelRef = useRef(false);
+  const docInput = useRef<HTMLInputElement>(null);
+  const imageInput = useRef<HTMLInputElement>(null);
 
   const available = kind === "translategemma" ? LANGS.filter((l) => TG_LANGS.includes(l.code)) : LANGS;
+  const imageOk = vision && kind === "chat";
 
   useEffect(() => store.set("src", src), [src]);
   useEffect(() => store.set("tgt", tgt), [tgt]);
+  useEffect(() => () => stopSpeaking(), []);
 
   // TranslateGemma only knows en ⇄ uz: snap other language choices back.
   useEffect(() => {
@@ -70,14 +72,54 @@ export default function Translator({ ready, kind, temperature }: Props) {
     setTgt(code);
   }
 
+  async function loadFile(file: File) {
+    setError("");
+    setNotice("");
+    try {
+      if (file.type.startsWith("image/")) {
+        if (!imageOk) throw new Error("Rasmdan tarjima uchun rasmni tushunadigan umumiy model va uning mmproj fayli kerak.");
+        setImage(await readImage(file));
+        setDocName(file.name);
+        setInput("");
+      } else {
+        const doc = await readDocument(file);
+        setImage(null);
+        setDocName(doc.name);
+        setInput(doc.text);
+      }
+      setOutput("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
+  function onDrop(e: DragEvent) {
+    e.preventDefault();
+    setDragOver(false);
+    const f = e.dataTransfer.files[0];
+    if (f) loadFile(f);
+  }
+
+  function clearAll() {
+    setInput("");
+    setOutput("");
+    setDocName(null);
+    setImage(null);
+    setNotice("");
+  }
+
   async function translate() {
-    if (!ready || busy || !input.trim() || src === tgt) return;
-    const pieces = splitText(input, kind === "chat" ? MAX_CHUNK_CHAT : MAX_CHUNK);
+    if (!ready || busy || src === tgt) return;
+    if (image) return translateImage();
+    if (!input.trim()) return;
+    const subtitles = isSubtitleFile(docName);
+    const pieces = splitText(input, kind === "chat" ? MAX_CHUNK_CHAT : MAX_CHUNK, subtitles ? isSubtitleMeta : undefined);
     const todo = pieces.map((p, i) => (p.translate ? i : -1)).filter((i) => i >= 0);
     const out: string[] = [];
     setBusy(true);
     setOutput("");
     setError("");
+    setNotice("");
     cancelRef.current = false;
     try {
       for (let n = 0; n < todo.length; n++) {
@@ -95,10 +137,35 @@ export default function Translator({ ready, kind, temperature }: Props) {
     }
   }
 
+  /** Vision models: read the text in the picture and translate it in one go. */
+  async function translateImage() {
+    if (!image) return;
+    setBusy(true);
+    setOutput("");
+    setError("");
+    try {
+      const prompt =
+        `Read all text in this image and translate it into ${langEnglish(tgt)}. ` +
+        `Output only the ${langEnglish(tgt)} translation, keeping the line structure. ` +
+        `If there is no text, describe the image briefly in ${langEnglish(tgt)}.`;
+      const result = await ask(prompt, { images: [image], temperature, onText: setOutput });
+      setOutput(result);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function stop() {
+    cancelRef.current = true;
+    if (image) stopAsk();
+  }
+
   function swap() {
     setSrc(tgt);
     setTgt(src);
-    if (output) {
+    if (output && !image) {
       setInput(output);
       setOutput(input);
     }
@@ -112,6 +179,26 @@ export default function Translator({ ready, kind, temperature }: Props) {
     } catch {
       /* ignore */
     }
+  }
+
+  async function saveOutput() {
+    try {
+      if (await saveTextAs(output, translatedName(docName, tgt))) setNotice("Tarjima saqlandi ✓");
+    } catch (e) {
+      setError(String(e));
+    }
+  }
+
+  function toggleSpeak(which: "in" | "out") {
+    if (speaking === which) {
+      stopSpeaking();
+      setSpeaking(null);
+      return;
+    }
+    const ok = speak(which === "in" ? input : output, which === "in" ? src : tgt, () =>
+      setSpeaking((s) => (s === which ? null : s)),
+    );
+    if (ok) setSpeaking(which);
   }
 
   function onKeyDown(e: KeyboardEvent) {
@@ -134,25 +221,68 @@ export default function Translator({ ready, kind, temperature }: Props) {
   return (
     <>
       {error && <pre className="error">{error}</pre>}
+      {notice && <div className="notice">{notice}</div>}
 
       <main className="panes">
-        <section className="pane">
-          <div className="pane-head">{langSelect(src, changeSrc, "Asl til")}</div>
-          <textarea
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={onKeyDown}
-            placeholder={src === "uz" ? "Tarjima qilinadigan matnni kiriting…" : "Enter text to translate…"}
-            spellCheck={false}
-            autoFocus
-          />
-          <div className="pane-foot">
-            <span className="muted">{input.length} belgi</span>
-            {input && (
-              <button className="link" onClick={() => { setInput(""); setOutput(""); }}>
-                Tozalash
+        <section
+          className={`pane${dragOver ? " drag" : ""}`}
+          onDragOver={(e) => {
+            e.preventDefault();
+            setDragOver(true);
+          }}
+          onDragLeave={() => setDragOver(false)}
+          onDrop={onDrop}
+        >
+          <div className="pane-head">
+            {langSelect(src, changeSrc, "Asl til")}
+            <span className="head-actions">
+              <button className="link" onClick={() => docInput.current?.click()} disabled={busy} title="txt, docx, pdf, srt, vtt, md…">
+                Fayl ochish
               </button>
-            )}
+              {imageOk && (
+                <button className="link" onClick={() => imageInput.current?.click()} disabled={busy}>
+                  Rasm
+                </button>
+              )}
+            </span>
+          </div>
+          <input ref={docInput} type="file" hidden accept={DOC_ACCEPT} onChange={(e) => { const f = e.target.files?.[0]; if (f) loadFile(f); e.target.value = ""; }} />
+          <input ref={imageInput} type="file" hidden accept={IMAGE_ACCEPT} onChange={(e) => { const f = e.target.files?.[0]; if (f) loadFile(f); e.target.value = ""; }} />
+          {image ? (
+            <div className="image-src">
+              <img src={image} alt="Tarjima qilinadigan rasm" />
+            </div>
+          ) : (
+            <textarea
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={onKeyDown}
+              placeholder={
+                src === "uz"
+                  ? "Matnni kiriting yoki faylni shu yerga tashlang…"
+                  : "Enter text or drop a file here…"
+              }
+              spellCheck={false}
+              autoFocus
+            />
+          )}
+          <div className="pane-foot">
+            <span className="muted">
+              {docName ? `${docName}${image ? "" : " · "}` : ""}
+              {image ? "" : `${input.length} belgi`}
+            </span>
+            <span className="head-actions">
+              {ttsAvailable && input && !image && (
+                <button className="link" onClick={() => toggleSpeak("in")}>
+                  {speaking === "in" ? "To'xtatish" : "Tinglash"}
+                </button>
+              )}
+              {(input || image) && (
+                <button className="link" onClick={clearAll}>
+                  Tozalash
+                </button>
+              )}
+            </span>
           </div>
         </section>
 
@@ -165,10 +295,23 @@ export default function Translator({ ready, kind, temperature }: Props) {
           <textarea value={output} readOnly placeholder={`Tarjima shu yerda chiqadi (${langLabel(tgt)})`} />
           <div className="pane-foot">
             <span className="muted">{progress ? `${progress[0]} / ${progress[1]} qism` : ""}</span>
-            {output && (
-              <button className="link" onClick={copy}>
-                {copied ? "Nusxalandi ✓" : "Nusxalash"}
-              </button>
+            {output && !busy && (
+              <span className="head-actions">
+                {ttsAvailable && (
+                  <button className="link" onClick={() => toggleSpeak("out")}>
+                    {speaking === "out" ? "To'xtatish" : "Tinglash"}
+                  </button>
+                )}
+                <button className="link" onClick={() => onOpenCanvas(output, docName)} title="Tarjimani Canvas'da tahrirlash">
+                  Canvas'da ochish
+                </button>
+                <button className="link" onClick={saveOutput}>
+                  Saqlash
+                </button>
+                <button className="link" onClick={copy}>
+                  {copied ? "Nusxalandi ✓" : "Nusxalash"}
+                </button>
+              </span>
             )}
           </div>
         </section>
@@ -177,11 +320,11 @@ export default function Translator({ ready, kind, temperature }: Props) {
       <footer className="bottom">
         <span className="muted hint">Ctrl + Enter — tarjima qilish</span>
         {busy ? (
-          <button className="primary" onClick={() => (cancelRef.current = true)}>
+          <button className="primary" onClick={stop}>
             To'xtatish
           </button>
         ) : (
-          <button className="primary" onClick={translate} disabled={!ready || !input.trim()}>
+          <button className="primary" onClick={translate} disabled={!ready || (!input.trim() && !image)}>
             Tarjima qilish
           </button>
         )}

@@ -79,7 +79,13 @@ fs.mkdirSync(unz);
 if (asset.name.endsWith(".tar.gz") || asset.name.endsWith(".tgz")) {
   execSync(`tar -xzf "${archive}" -C "${unz}"`, { stdio: "inherit" });
 } else if (process.platform === "win32") {
-  execSync(`powershell -NoProfile -Command "Expand-Archive -Path '${archive}' -DestinationPath '${unz}' -Force"`, { stdio: "inherit" });
+  // Windows 10+ ships bsdtar, which also reads .zip. Expand-Archive is only a fallback:
+  // it broke on GitHub's Windows runners ("Cannot find an overload for ExtractToDirectory").
+  try {
+    execSync(`tar -xf "${archive}" -C "${unz}"`, { stdio: "inherit" });
+  } catch {
+    execSync(`powershell -NoProfile -Command "Expand-Archive -Path '${archive}' -DestinationPath '${unz}' -Force"`, { stdio: "inherit" });
+  }
 } else {
   execSync(`unzip -q "${archive}" -d "${unz}"`, { stdio: "inherit" });
 }

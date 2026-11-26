@@ -10,11 +10,11 @@ export const MAX_CHUNK_CHAT = 1200;
 export type Piece = { text: string; translate: boolean };
 
 /** Splits text into pieces. Line breaks are kept as non-translated pieces. */
-export function splitText(input: string, maxChunk = MAX_CHUNK): Piece[] {
+export function splitText(input: string, maxChunk = MAX_CHUNK, keepLine?: (line: string) => boolean): Piece[] {
   const pieces: Piece[] = [];
   const lines = input.split(/(\r?\n)/);
   for (const line of lines) {
-    if (line === "\n" || line === "\r\n" || line.trim() === "") {
+    if (line === "\n" || line === "\r\n" || line.trim() === "" || keepLine?.(line)) {
       pieces.push({ text: line, translate: false });
       continue;
     }

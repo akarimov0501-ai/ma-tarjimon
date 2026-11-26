@@ -47,6 +47,12 @@ struct EngineState(Mutex<Option<Engine>>);
 struct EngineInfo {
     mode: Mode,
     ctx_size: u32,
+    /// The model accepts images (projector loaded).
+    vision: bool,
+    /// The model accepts audio (projector loaded).
+    audio: bool,
+    /// Projector file in use, if any.
+    mmproj: Option<String>,
 }
 
 /// Languages offered in the UI. TranslateGemma mode only accepts `en` and `uz`.
@@ -204,6 +210,7 @@ fn current(state: &EngineState) -> Result<(u16, Mode), String> {
 /// Starts llama-server with the chosen model and waits until it reports healthy.
 ///
 /// `prompt_mode`: "auto" (default), "translategemma" or "chat".
+/// `mmproj`: "auto" (default, look next to the model), "none", or a path to the projector.
 #[tauri::command]
 async fn start_engine(
     app: AppHandle,
@@ -212,6 +219,7 @@ async fn start_engine(
     use_gpu: bool,
     ctx_size: Option<u32>,
     prompt_mode: Option<String>,
+    mmproj: Option<String>,
 ) -> Result<EngineInfo, String> {
     stop_inner(&state);
 
@@ -237,6 +245,23 @@ async fn start_engine(
     let log = log_path(&app)?;
     let log_file = File::create(&log).map_err(|e| e.to_string())?;
 
+    // Images / audio need the model's projector file. TranslateGemma is text-only here.
+    let projector: Option<PathBuf> = if guess == Mode::TranslateGemma {
+        None
+    } else {
+        match mmproj.as_deref().unwrap_or("auto") {
+            "none" => None,
+            "auto" => find_mmproj(Path::new(&model_path)),
+            path => {
+                let p = PathBuf::from(path);
+                if !p.is_file() {
+                    return Err(format!("mmproj fayli topilmadi: {path}"));
+                }
+                Some(p)
+            }
+        }
+    };
+
     let port_s = port.to_string();
     let ctx_s = ctx.to_string();
     let mut cmd = Command::new(&exe);
@@ -249,6 +274,12 @@ async fn start_engine(
     ]);
     if guess == Mode::Chat {
         cmd.arg("--jinja");
+    }
+    if let Some(p) = &projector {
+        cmd.arg("--mmproj").arg(p);
+        if !use_gpu {
+            cmd.arg("--no-mmproj-offload");
+        }
     }
     cmd.current_dir(exe.parent().unwrap())
         .stdin(Stdio::null())
@@ -303,27 +334,83 @@ async fn start_engine(
         return Err(format!("Model 5 daqiqada yuklanmadi.\n\n{}", log_tail(&log)));
     }
 
+    let props: Value = match client
+        .get(format!("{base}/props"))
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+    {
+        Ok(r) => r.json().await.unwrap_or(Value::Null),
+        Err(_) => Value::Null,
+    };
+
     // Auto mode: a TranslateGemma model with a renamed file is recognised by its template.
     let mut mode = guess;
     if requested.is_none() && mode == Mode::Chat {
-        if let Ok(r) = client
-            .get(format!("{base}/props"))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await
-        {
-            if let Ok(props) = r.json::<Value>().await {
-                let tpl = props.get("chat_template").and_then(Value::as_str).unwrap_or("");
-                if is_translategemma_template(tpl) {
-                    mode = Mode::TranslateGemma;
-                }
-            }
+        let tpl = props.get("chat_template").and_then(Value::as_str).unwrap_or("");
+        if is_translategemma_template(tpl) {
+            mode = Mode::TranslateGemma;
         }
     }
     if let Some(e) = state.0.lock().unwrap().as_mut() {
         e.mode = mode;
     }
-    Ok(EngineInfo { mode, ctx_size: ctx })
+    let (vision, audio) = modalities(&props, projector.is_some());
+    Ok(EngineInfo {
+        mode,
+        ctx_size: ctx,
+        vision,
+        audio,
+        mmproj: projector.map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
+/// Reads what the loaded model accepts besides text. Older llama-server builds have no
+/// `modalities` field: then a loaded projector is assumed to mean images.
+fn modalities(props: &Value, has_projector: bool) -> (bool, bool) {
+    match props.get("modalities") {
+        Some(m) => (
+            m.get("vision").and_then(Value::as_bool).unwrap_or(false),
+            m.get("audio").and_then(Value::as_bool).unwrap_or(false),
+        ),
+        None => (has_projector, false),
+    }
+}
+
+/// Finds a multimodal projector (`*mmproj*.gguf`) next to the model. When there are several,
+/// the one sharing the longest name prefix with the model wins.
+fn find_mmproj(model_path: &Path) -> Option<PathBuf> {
+    let dir = model_path.parent()?;
+    let model_name = model_path.file_name()?.to_string_lossy().to_lowercase();
+    let mut best: Option<(usize, PathBuf)> = None;
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_lowercase();
+        if !name.contains("mmproj") || !name.ends_with(".gguf") || path == model_path {
+            continue;
+        }
+        let score = mmproj_score(&model_name, &name);
+        if best.as_ref().map_or(true, |(s, _)| score > *s) {
+            best = Some((score, path));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// Length of the common prefix of the model name and the projector name with "mmproj-" removed.
+fn mmproj_score(model_name: &str, mmproj_name: &str) -> usize {
+    let cleaned = mmproj_name.replacen("mmproj-", "", 1).replacen("-mmproj", "", 1);
+    model_name
+        .chars()
+        .zip(cleaned.chars())
+        .take_while(|(a, b)| a == b)
+        .count()
+}
+
+/// Writes a file the user chose in a save dialog (translations, documents).
+#[tauri::command]
+fn save_file(path: String, data: Vec<u8>) -> Result<(), String> {
+    std::fs::write(&path, data).map_err(|e| format!("Fayl saqlanmadi: {e}"))
 }
 
 #[tauri::command]
@@ -441,6 +528,46 @@ struct ChatCancel(AtomicBool);
 struct ChatTurn {
     role: String,
     content: String,
+    /// Images as data URLs (`data:image/png;base64,...`). User turns only.
+    #[serde(default)]
+    images: Vec<String>,
+    /// Audio clips, base64 without a data-URL prefix. User turns only.
+    #[serde(default)]
+    audio: Vec<AudioClip>,
+}
+
+#[derive(Deserialize)]
+struct AudioClip {
+    data: String,
+    /// "wav" or "mp3" (what llama-server accepts).
+    format: String,
+}
+
+/// OpenAI-style content: a plain string, or parts when images / audio are attached.
+fn turn_content(t: &ChatTurn) -> Result<Value, String> {
+    if t.images.is_empty() && t.audio.is_empty() {
+        return Ok(Value::String(t.content.clone()));
+    }
+    if t.role != "user" {
+        return Err("Rasm va audio faqat foydalanuvchi xabarida bo'lishi mumkin".into());
+    }
+    let mut parts = Vec::new();
+    if !t.content.trim().is_empty() {
+        parts.push(json!({ "type": "text", "text": t.content }));
+    }
+    for url in &t.images {
+        if !url.starts_with("data:image/") {
+            return Err("Rasm data URL ko'rinishida bo'lishi kerak".into());
+        }
+        parts.push(json!({ "type": "image_url", "image_url": { "url": url } }));
+    }
+    for a in &t.audio {
+        if a.format != "wav" && a.format != "mp3" {
+            return Err(format!("Audio formati qo'llanmaydi: {} (faqat wav/mp3)", a.format));
+        }
+        parts.push(json!({ "type": "input_audio", "input_audio": { "data": a.data, "format": a.format } }));
+    }
+    Ok(Value::Array(parts))
 }
 
 /// Streamed to the UI through a Tauri channel.
@@ -500,7 +627,7 @@ fn chat_messages(system: Option<&str>, turns: &[ChatTurn]) -> Result<Vec<Value>,
         if t.role != "user" && t.role != "assistant" {
             return Err(format!("Noma'lum xabar roli: {}", t.role));
         }
-        out.push(json!({ "role": t.role, "content": t.content }));
+        out.push(json!({ "role": t.role, "content": turn_content(t)? }));
     }
     if out.last().and_then(|m| m["role"].as_str()) != Some("user") {
         return Err("Oxirgi xabar foydalanuvchidan bo'lishi kerak".into());
@@ -600,7 +727,8 @@ pub fn run() {
             stop_engine,
             translate,
             chat,
-            stop_chat
+            stop_chat,
+            save_file
         ])
         .build(tauri::generate_context!())
         .expect("error while building MA Tarjimon");
@@ -671,13 +799,68 @@ mod tests {
         );
     }
 
+    fn turn(role: &str, content: &str) -> ChatTurn {
+        ChatTurn { role: role.into(), content: content.into(), images: vec![], audio: vec![] }
+    }
+
+    #[test]
+    fn attachments_become_parts() {
+        let mut t = turn("user", "Bu nima?");
+        assert_eq!(turn_content(&t).unwrap(), Value::String("Bu nima?".into()));
+        t.images.push("data:image/png;base64,AAAA".into());
+        t.audio.push(AudioClip { data: "UklGRg==".into(), format: "wav".into() });
+        let parts = turn_content(&t).unwrap();
+        assert_eq!(parts[0]["type"], "text");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA");
+        assert_eq!(parts[2]["input_audio"]["format"], "wav");
+
+        let mut no_text = turn("user", "  ");
+        no_text.images.push("data:image/jpeg;base64,BBBB".into());
+        assert_eq!(turn_content(&no_text).unwrap().as_array().unwrap().len(), 1);
+
+        let mut bad_url = turn("user", "x");
+        bad_url.images.push("file:///etc/passwd".into());
+        assert!(turn_content(&bad_url).is_err());
+
+        let mut bad_fmt = turn("user", "x");
+        bad_fmt.audio.push(AudioClip { data: "x".into(), format: "ogg".into() });
+        assert!(turn_content(&bad_fmt).is_err());
+
+        let mut assistant_img = turn("assistant", "x");
+        assistant_img.images.push("data:image/png;base64,AAAA".into());
+        assert!(turn_content(&assistant_img).is_err());
+    }
+
+    #[test]
+    fn mmproj_matching() {
+        assert_eq!(props_modalities_vision_audio(r#"{"modalities":{"vision":true,"audio":true}}"#, true), (true, true));
+        assert_eq!(props_modalities_vision_audio(r#"{"modalities":{"vision":false}}"#, true), (false, false));
+        assert_eq!(props_modalities_vision_audio("{}", true), (true, false));
+        assert_eq!(props_modalities_vision_audio("{}", false), (false, false));
+
+        let model = "gemma-3-4b-it-q4_k_m.gguf";
+        assert!(
+            mmproj_score(model, "mmproj-gemma-3-4b-it-f16.gguf") > mmproj_score(model, "mmproj-qwen2.5-vl-7b-f16.gguf")
+        );
+
+        let dir = std::env::temp_dir().join(format!("ma-tarjimon-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let model_path = dir.join("Qwen2.5-Omni-3B-Q4_K_M.gguf");
+        for name in ["Qwen2.5-Omni-3B-Q4_K_M.gguf", "mmproj-Qwen2.5-Omni-3B-f16.gguf", "mmproj-gemma-3-4b-f16.gguf", "notes.txt"] {
+            std::fs::write(dir.join(name), b"x").unwrap();
+        }
+        let found = find_mmproj(&model_path).unwrap();
+        assert_eq!(found.file_name().unwrap(), "mmproj-Qwen2.5-Omni-3B-f16.gguf");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn props_modalities_vision_audio(json: &str, has_projector: bool) -> (bool, bool) {
+        modalities(&serde_json::from_str(json).unwrap(), has_projector)
+    }
+
     #[test]
     fn chat_messages_build() {
-        let turns = vec![
-            ChatTurn { role: "user".into(), content: "Salom".into() },
-            ChatTurn { role: "assistant".into(), content: "Assalomu alaykum!".into() },
-            ChatTurn { role: "user".into(), content: "Qalaysan?".into() },
-        ];
+        let turns = vec![turn("user", "Salom"), turn("assistant", "Assalomu alaykum!"), turn("user", "Qalaysan?")];
         let m = chat_messages(Some("  Sen yordamchisan  "), &turns).unwrap();
         assert_eq!(m.len(), 4);
         assert_eq!(m[0]["role"], "system");
@@ -685,7 +868,7 @@ mod tests {
         assert_eq!(m[3]["content"], "Qalaysan?");
         assert_eq!(chat_messages(Some("   "), &turns).unwrap().len(), 3);
         assert!(chat_messages(None, &turns[..2]).is_err());
-        let bad = vec![ChatTurn { role: "tool".into(), content: "x".into() }];
+        let bad = vec![turn("tool", "x")];
         assert!(chat_messages(None, &bad).is_err());
     }
 
